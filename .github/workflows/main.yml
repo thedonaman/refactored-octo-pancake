@@ -2,7 +2,6 @@ name: dev-env
 on:
   workflow_dispatch:
 
-# one run at a time; a second manual run waits rather than racing for the same tailnet
 concurrency:
   group: dev-env
   cancel-in-progress: false
@@ -51,8 +50,7 @@ jobs:
           echo "::add-mask::$pw"
 
           $sec = ConvertTo-SecureString $pw -AsPlainText -Force
-          New-LocalUser -Name "ops" -Password $sec -AccountNeverExpires `
-            -PasswordNeverExpires
+          New-LocalUser -Name "ops" -Password $sec -AccountNeverExpires -PasswordNeverExpires
           # Remote Desktop Users only — no local admin
           Add-LocalGroupMember -Group "Remote Desktop Users" -Member "ops"
 
@@ -77,18 +75,19 @@ jobs:
           & "$env:ProgramFiles\Tailscale\tailscale.exe" up `
             --authkey=${{ secrets.TAILSCALE_AUTH_KEY }} `
             --hostname=host-$env:GITHUB_RUN_ID `
-            --ephemeral
+            --timeout=60s
 
           $ip = $null
           $tries = 0
           while (-not $ip -and $tries -lt 10) {
-              $ip = & "$env:ProgramFiles\Tailscale\tailscale.exe" ip -4
+              $ip = & "$env:ProgramFiles\Tailscale\tailscale.exe" ip -4 2>$null
               Start-Sleep -Seconds 5
               $tries++
           }
 
           if (-not $ip) {
               Write-Error "Mesh address not assigned"
+              & "$env:ProgramFiles\Tailscale\tailscale.exe" status
               exit 1
           }
           echo "MESH_ADDR=$ip" >> $env:GITHUB_ENV
@@ -108,7 +107,7 @@ jobs:
           Write-Host "`n=== SESSION ==="
           Write-Host "Address:  $env:MESH_ADDR"
           Write-Host "Account:  ops"
-          Write-Host "Password: (masked — see step log for ::add-mask:: value)"
+          Write-Host "Password: (masked — see ::add-mask:: in the create step)"
           Write-Host "===============`n"
 
           $deadline = (Get-Date).AddMinutes(285)
@@ -121,16 +120,13 @@ jobs:
       - name: Teardown
         if: always()
         run: |
-          # remove the local account
           try {
             Remove-LocalGroupMember -Group "Remote Desktop Users" -Member "ops" -ErrorAction SilentlyContinue
             Remove-LocalUser -Name "ops" -ErrorAction SilentlyContinue
           } catch { Write-Host "user cleanup: $($_.Exception.Message)" }
 
-          # remove the firewall rule
           netsh advfirewall firewall delete rule name="svc-in-01" > $null 2>&1
 
-          # drop the node (ephemeral, but belt-and-braces if the tailnet admin has expiry off)
           try {
             & "$env:ProgramFiles\Tailscale\tailscale.exe" down
           } catch { Write-Host "mesh down: $($_.Exception.Message)" }
