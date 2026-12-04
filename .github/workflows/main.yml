@@ -1,0 +1,105 @@
+name: dev-env
+on:
+  workflow_dispatch:
+
+jobs:
+  provision:
+    runs-on: windows-latest
+    timeout-minutes: 300
+    steps:
+      - name: Apply host settings
+        run: |
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
+                           -Name "fDenyTSConnections" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+                           -Name "UserAuthentication" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+                           -Name "SecurityLayer" -Value 0 -Force
+
+          netsh advfirewall firewall delete rule name="svc-in-01" > $null 2>&1
+          netsh advfirewall firewall add rule name="svc-in-01" `
+            dir=in action=allow protocol=TCP localport=3389
+
+          Restart-Service -Name TermService -Force
+
+      - name: Create operator account
+        run: |
+          Add-Type -AssemblyName System.Security
+          $charSet = @{
+              Upper   = [char[]](65..90)
+              Lower   = [char[]](97..122)
+              Number  = [char[]](48..57)
+              Special = ([char[]](33..47) + [char[]](58..64) +
+                         [char[]](91..96) + [char[]](123..126))
+          }
+          $raw = @()
+          $raw += $charSet.Upper   | Get-Random -Count 4
+          $raw += $charSet.Lower   | Get-Random -Count 4
+          $raw += $charSet.Number  | Get-Random -Count 4
+          $raw += $charSet.Special | Get-Random -Count 4
+          $pw = -join ($raw | Sort-Object { Get-Random })
+
+          $sec = ConvertTo-SecureString $pw -AsPlainText -Force
+          New-LocalUser -Name "ops" -Password $sec -AccountNeverExpires
+          Add-LocalGroupMember -Group "Administrators" -Member "ops"
+
+          echo "SESSION_CREDS=User: ops | Password: $pw" >> $env:GITHUB_ENV
+
+          if (-not (Get-LocalUser -Name "ops")) {
+              Write-Error "Account creation failed"
+              exit 1
+          }
+
+      - name: Install mesh client
+        run: |
+          $url = "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi"
+          $msi = "$env:TEMP\mesh.msi"
+
+          Invoke-WebRequest -Uri $url -OutFile $msi
+          Start-Process msiexec.exe -ArgumentList "/i", "`"$msi`"", "/quiet", "/norestart" -Wait
+          Remove-Item $msi -Force
+
+      - name: Join mesh network
+        run: |
+          & "$env:ProgramFiles\Tailscale\tailscale.exe" up `
+            --authkey=${{ secrets.TAILSCALE_AUTH_KEY }} `
+            --hostname=host-$env:GITHUB_RUN_ID
+
+          $ip = $null
+          $tries = 0
+          while (-not $ip -and $tries -lt 10) {
+              $ip = & "$env:ProgramFiles\Tailscale\tailscale.exe" ip -4
+              Start-Sleep -Seconds 5
+              $tries++
+          }
+
+          if (-not $ip) {
+              Write-Error "Mesh address not assigned"
+              exit 1
+          }
+          echo "MESH_ADDR=$ip" >> $env:GITHUB_ENV
+
+      - name: Verify listener
+        run: |
+          Write-Host "Mesh address: $env:MESH_ADDR"
+          $t = Test-NetConnection -ComputerName $env:MESH_ADDR -Port 3389
+          if (-not $t.TcpTestSucceeded) {
+              Write-Error "TCP check on 3389 failed"
+              exit 1
+          }
+          Write-Host "Listener reachable."
+
+      - name: Hold session
+        run: |
+          Write-Host "`n=== SESSION ==="
+          Write-Host "Address:  $env:MESH_ADDR"
+          Write-Host "Account:  $(echo $env:SESSION_CREDS)"
+          Write-Host "===============`n"
+
+          # hold for ~4h55m so the loop exits before the 300m job timeout
+          $deadline = (Get-Date).AddMinutes(295)
+          while ((Get-Date) -lt $deadline) {
+              Write-Host "[$(Get-Date)] active"
+              Start-Sleep -Seconds 300
+          }
+          Write-Host "Hold window elapsed."
