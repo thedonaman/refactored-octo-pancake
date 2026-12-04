@@ -46,20 +46,29 @@ jobs:
           $raw += $charSet.Special | Get-Random -Count 4
           $pw = -join ($raw | Sort-Object { Get-Random })
 
-          # mask before it can ever hit a log line
-          echo "::add-mask::$pw"
-
           $sec = ConvertTo-SecureString $pw -AsPlainText -Force
           New-LocalUser -Name "ops" -Password $sec -AccountNeverExpires -PasswordNeverExpires
           # Remote Desktop Users only — no local admin
           Add-LocalGroupMember -Group "Remote Desktop Users" -Member "ops"
 
-          echo "SESSION_CREDS=User: ops | Password: $pw" >> $env:GITHUB_ENV
-
           if (-not (Get-LocalUser -Name "ops")) {
               Write-Error "Account creation failed"
               exit 1
           }
+
+          # write creds to the job summary once, then mask for the rest of the run
+          @"
+          ### Session credentials
+
+          | Field | Value |
+          |---|---|
+          | Account  | ``ops`` |
+          | Password | ``$pw`` |
+
+          Address appears in the next summary block once the mesh joins.
+          "@ | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+
+          echo "::add-mask::$pw"
 
       - name: Install mesh client
         run: |
@@ -102,12 +111,18 @@ jobs:
           }
           Write-Host "Listener reachable."
 
+          @"
+          ### Address
+
+          ``$env:MESH_ADDR``
+          "@ | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+
       - name: Hold session
         run: |
           Write-Host "`n=== SESSION ==="
           Write-Host "Address:  $env:MESH_ADDR"
           Write-Host "Account:  ops"
-          Write-Host "Password: (masked — see ::add-mask:: in the create step)"
+          Write-Host "See the run summary (top of this job) for the password."
           Write-Host "===============`n"
 
           $deadline = (Get-Date).AddMinutes(285)
