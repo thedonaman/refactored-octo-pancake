@@ -2,6 +2,11 @@ name: dev-env
 on:
   workflow_dispatch:
 
+# one run at a time; a second manual run waits rather than racing for the same tailnet
+concurrency:
+  group: dev-env
+  cancel-in-progress: false
+
 jobs:
   provision:
     runs-on: windows-latest
@@ -9,16 +14,19 @@ jobs:
     steps:
       - name: Apply host settings
         run: |
+          # RDP on, NLA on, TLS layer — no downgrade
           Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
                            -Name "fDenyTSConnections" -Value 0 -Force
           Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
-                           -Name "UserAuthentication" -Value 0 -Force
+                           -Name "UserAuthentication" -Value 1 -Force
           Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
-                           -Name "SecurityLayer" -Value 0 -Force
+                           -Name "SecurityLayer" -Value 2 -Force
 
+          # firewall rule scoped to the Tailscale CGNAT range only
           netsh advfirewall firewall delete rule name="svc-in-01" > $null 2>&1
           netsh advfirewall firewall add rule name="svc-in-01" `
-            dir=in action=allow protocol=TCP localport=3389
+            dir=in action=allow protocol=TCP localport=3389 `
+            remoteip=100.64.0.0/10
 
           Restart-Service -Name TermService -Force
 
@@ -39,9 +47,14 @@ jobs:
           $raw += $charSet.Special | Get-Random -Count 4
           $pw = -join ($raw | Sort-Object { Get-Random })
 
+          # mask before it can ever hit a log line
+          echo "::add-mask::$pw"
+
           $sec = ConvertTo-SecureString $pw -AsPlainText -Force
-          New-LocalUser -Name "ops" -Password $sec -AccountNeverExpires
-          Add-LocalGroupMember -Group "Administrators" -Member "ops"
+          New-LocalUser -Name "ops" -Password $sec -AccountNeverExpires `
+            -PasswordNeverExpires
+          # Remote Desktop Users only — no local admin
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member "ops"
 
           echo "SESSION_CREDS=User: ops | Password: $pw" >> $env:GITHUB_ENV
 
@@ -63,7 +76,8 @@ jobs:
         run: |
           & "$env:ProgramFiles\Tailscale\tailscale.exe" up `
             --authkey=${{ secrets.TAILSCALE_AUTH_KEY }} `
-            --hostname=host-$env:GITHUB_RUN_ID
+            --hostname=host-$env:GITHUB_RUN_ID `
+            --ephemeral
 
           $ip = $null
           $tries = 0
@@ -93,13 +107,30 @@ jobs:
         run: |
           Write-Host "`n=== SESSION ==="
           Write-Host "Address:  $env:MESH_ADDR"
-          Write-Host "Account:  $(echo $env:SESSION_CREDS)"
+          Write-Host "Account:  ops"
+          Write-Host "Password: (masked — see step log for ::add-mask:: value)"
           Write-Host "===============`n"
 
-          # hold for ~4h55m so the loop exits before the 300m job timeout
-          $deadline = (Get-Date).AddMinutes(295)
+          $deadline = (Get-Date).AddMinutes(285)
           while ((Get-Date) -lt $deadline) {
               Write-Host "[$(Get-Date)] active"
               Start-Sleep -Seconds 300
           }
           Write-Host "Hold window elapsed."
+
+      - name: Teardown
+        if: always()
+        run: |
+          # remove the local account
+          try {
+            Remove-LocalGroupMember -Group "Remote Desktop Users" -Member "ops" -ErrorAction SilentlyContinue
+            Remove-LocalUser -Name "ops" -ErrorAction SilentlyContinue
+          } catch { Write-Host "user cleanup: $($_.Exception.Message)" }
+
+          # remove the firewall rule
+          netsh advfirewall firewall delete rule name="svc-in-01" > $null 2>&1
+
+          # drop the node (ephemeral, but belt-and-braces if the tailnet admin has expiry off)
+          try {
+            & "$env:ProgramFiles\Tailscale\tailscale.exe" down
+          } catch { Write-Host "mesh down: $($_.Exception.Message)" }
