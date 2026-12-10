@@ -26,10 +26,14 @@ jobs:
       - name: Create operator account
         run: |
           PW=$(openssl rand -base64 18 | tr -d '/+=' | head -c 16)
+
+          # create the user with a home dir and bash shell, then set the password
+          sudo useradd -m -s /bin/bash ops
           echo "ops:$PW" | sudo chpasswd
+
           sudo usermod -aG sudo ops
 
-          # let the ops user authenticate by password only
+          # let the ops user authenticate by password for sudo too
           echo "ops ALL=(ALL) ALL" | sudo tee /etc/sudoers.d/ops > /dev/null
           sudo chmod 440 /etc/sudoers.d/ops
 
